@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+
+# vispr - protocol-aware message bus for terminal apps
+# usage:
+#   vispr listen <role> <handler-command>         — non-interactive handler (glow, cat, chafa)
+#   vispr listen -i <role> <handler-command>      — interactive handler (less, vim)
+#   vispr send <json>                             — send a message (respects "to" field if present)
+#   vispr emit [--to <role>] [--id <id>] [--re <id>] <event> <key=val>...
+#                                                 — build and send a JSON message
+#   vispr ps                                      — list active listeners in the session
+
+resolve_session() {
+    if [[ -n "${VISPR_SESSION:-}" ]]; then
+        echo "$VISPR_SESSION"
+        return
+    fi
+
+    if [[ -n "${TMUX:-}" ]]; then
+        tmux display-message -p '#S'
+        return
+    fi
+
+    echo "error: no session — set VISPR_SESSION or run inside tmux" >&2
+    exit 1
+}
+
+SESSION="$(resolve_session)"
+SOCKET_DIR="/tmp/vispr/$SESSION"
+
+mkdir -p "$SOCKET_DIR"
+
+cmd_listen() {
+    local interactive=false
+    if [[ "$1" == "-i" ]]; then
+        interactive=true
+        shift
+    fi
+
+    local role="$1"; shift
+    local handler="$*"
+
+    if [[ -z "$role" || -z "$handler" ]]; then
+        echo "usage: vispr listen [-i] <role> <handler-command>"
+        echo "  handler receives JSON fields as env vars: VISPR_EVENT, VISPR_PATH, etc."
+        echo "  -i: interactive mode (handler can use terminal, gets killed on new event)"
+        exit 1
+    fi
+
+    local sockid="$role-$$"
+    local socket="$SOCKET_DIR/$sockid.sock"
+    local msgfile="$SOCKET_DIR/$sockid.msg"
+    local hpidfile="$SOCKET_DIR/$sockid.hpid"
+
+    cleanup() { rm -f "$socket" "$msgfile" "$hpidfile"; }
+    trap cleanup EXIT
+    rm -f "$socket" "$msgfile" "$hpidfile"
+
+    export VISPR_ROLE="$role"
+
+    echo "[$role] listening on $socket (session: $SESSION)"
+
+    if [[ "$interactive" == true ]]; then
+        listen_interactive "$socket" "$msgfile" "$hpidfile" "$handler"
+    else
+        listen_simple "$socket" "$handler"
+    fi
+}
+
+listen_simple() {
+    local socket="$1"
+    local handler="$2"
+
+    while IFS= read -r line; do
+        eval "$(echo "$line" | jq -r '[ (to_entries[] | select(.key != "data") | "export VISPR_\(.key | ascii_upcase)=\(.value | @sh)"), ((.data // {}) | to_entries[] | "export VISPR_\(.key | ascii_upcase)=\(.value | @sh)") ] | .[]' 2>/dev/null)" || continue
+        clear
+        eval "$handler" </dev/null
+    done < <(socat UNIX-LISTEN:"$socket",fork,unlink-early STDOUT 2>/dev/null)
+}
+
+listen_interactive() {
+    local socket="$1"
+    local msgfile="$2"
+    local hpidfile="$3"
+    local handler="$4"
+
+    # background: read socket, save message, kill current handler
+    (while IFS= read -r line; do
+        echo "$line" > "$msgfile"
+        hpid=$(cat "$hpidfile" 2>/dev/null)
+        if [[ -n "$hpid" ]]; then
+            pkill -9 -P "$hpid" 2>/dev/null
+            kill -9 "$hpid" 2>/dev/null
+        fi
+    done < <(socat UNIX-LISTEN:"$socket",fork,unlink-early STDOUT 2>/dev/null)) &
+
+    while true; do
+        while [[ ! -f "$msgfile" ]]; do sleep 0.1; done
+
+        local line
+        line=$(cat "$msgfile")
+        rm -f "$msgfile"
+
+        eval "$(echo "$line" | jq -r '[ (to_entries[] | select(.key != "data") | "export VISPR_\(.key | ascii_upcase)=\(.value | @sh)"), ((.data // {}) | to_entries[] | "export VISPR_\(.key | ascii_upcase)=\(.value | @sh)") ] | .[]' 2>/dev/null)" || continue
+
+        clear
+
+        (
+            mypid=$(exec sh -c 'echo $PPID')
+            echo "$mypid" > "$hpidfile"
+            eval "$handler"
+        ) || true
+    done
+}
+
+role_of_sock() {
+    local name
+    name=$(basename "$1" .sock)
+    echo "${name%-*}"
+}
+
+matches_target() {
+    local role="$1" target="$2"
+    local IFS=,
+    for t in $target; do
+        [[ "$role" == "$t" ]] && return 0
+    done
+    return 1
+}
+
+cmd_send() {
+    local msg="$1"
+    local target
+    target=$(echo "$msg" | jq -r '.to // empty' 2>/dev/null)
+    local self_role="${VISPR_ROLE:-}"
+
+    for sock in "$SOCKET_DIR"/*.sock; do
+        [[ -S "$sock" ]] || continue
+        local sock_role
+        sock_role=$(role_of_sock "$sock")
+        [[ "$sock_role" == "$self_role" ]] && [[ -n "$self_role" ]] && continue
+        if [[ -n "$target" ]] && ! matches_target "$sock_role" "$target"; then
+            continue
+        fi
+        echo "$msg" | socat - UNIX-CONNECT:"$sock" 2>/dev/null &
+    done
+    wait
+}
+
+cmd_emit() {
+    local target="" msg_id="" reply_to=""
+    while true; do
+        case "${1:-}" in
+            --to) target="$2"; shift 2 ;;
+            --id) msg_id="$2"; shift 2 ;;
+            --re) reply_to="$2"; shift 2 ;;
+            *) break ;;
+        esac
+    done
+
+    local event="$1"; shift
+    local sender="${VISPR_ROLE:-unknown}"
+    local data=""
+    for kv in "$@"; do
+        local key="${kv%%=*}"
+        local val="${kv#*=}"
+        [[ -n "$data" ]] && data="$data,"
+        data="$data\"$key\":\"$val\""
+    done
+    local json="{\"ver\":\"0.0.2\",\"event\":\"$event\",\"sender\":\"$sender\""
+    [[ -n "$target" ]] && json="$json,\"to\":\"$target\""
+    [[ -n "$msg_id" ]] && json="$json,\"id\":\"$msg_id\""
+    [[ -n "$reply_to" ]] && json="$json,\"re\":\"$reply_to\""
+    if [[ -n "$data" ]]; then
+        json="$json,\"data\":{$data}"
+    fi
+    json="$json}"
+    cmd_send "$json"
+}
+
+cmd_ps() {
+    for sock in "$SOCKET_DIR"/*.sock; do
+        [[ -S "$sock" ]] && role_of_sock "$sock"
+    done
+}
+
+case "${1:-}" in
+    listen) shift; cmd_listen "$@" ;;
+    send)   shift; cmd_send "$@" ;;
+    emit)   shift; cmd_emit "$@" ;;
+    ps)     cmd_ps ;;
+    *)
+        echo "usage: vispr <listen|send|emit|ps> [args...]"
+        exit 1
+        ;;
+esac
